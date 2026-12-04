@@ -44,7 +44,7 @@ import _path from 'node:path'
 import { readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync, rmSync } from 'node:fs'
 import { join, resolve, relative, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { generateKeyPairSync, sign as edSign, verify as edVerify } from 'node:crypto'
+import { generateKeyPairSync, sign as edSign, verify as edVerify, randomBytes, createHmac } from 'node:crypto'
 import * as D from './dcbor.mjs'
 import { didKey, publicKeyOf } from './vrc.mjs'
 
@@ -53,11 +53,40 @@ const PRIVATE = /[a-z]:[\\/]users[\\/]|\/c\/users|\/home\/|\/root\/|desktop-|\\\
 const redact = (s) => s.replace(new RegExp(PRIVATE.source, 'gi'), '[redacted]')
 
 // ---------------------------------------------------------------- minting
+const SALT_KEY = 42, SALT_LEN = 16   // PERMANENT once a salted bundle exists; the same in bundle.py
+const SALT_MODE = 'hmac-sha256/lane/1'
+// On for every new mint (2026-12-04); KAPPA_SALT=0 mints the old unsalted shape for one run.
+const saltedDefault = () => { const e = process.env.KAPPA_SALT; return e == null ? true : !['0', '', 'false', 'no'].includes(e) }
+// Keyed salt, so a mint is reproducible: salt = HMAC(lane key, the leaf without its salt)[:16],
+// lane key = HMAC(master key, "kappa-salt/1/lane" 0x00 lane). The master key: 32 random bytes kept OFF every repo.
+const saltKeyFile = () => process.env.KAPPA_SALT_KEY_FILE || _path.join(_os.homedir(), '.kappa', 'salt.key')
+function masterKey(create = true) {
+  const p = saltKeyFile()
+  if (!_fs.existsSync(p)) {
+    if (!create) return null
+    _fs.mkdirSync(_path.dirname(p), { recursive: true }); _fs.writeFileSync(p, randomBytes(32))
+    console.error(`[kappa] made a new salt key at ${p}; keep it, never commit it`)
+  }
+  const k = _fs.readFileSync(p); if (k.length !== 32) throw new Error(`salt key at ${p} is not 32 bytes`); return k
+}
+const hmac16 = (key, tag, bytes) => createHmac('sha256', key).update(Buffer.concat([Buffer.from(tag + '\0'), Buffer.from(bytes)])).digest().subarray(0, SALT_LEN)
+const laneKey = (master, lane) => createHmac('sha256', master).update(Buffer.concat([Buffer.from('kappa-salt/1/lane\0'), Buffer.from(lane)])).digest()
+const objectSalt = (lk, v) => hmac16(lk, 'obj', D.encode(v))
+const edgeSalt = (lk, e) => hmac16(lk, 'edge', D.encode(e))
+
 class Bundle {
-  constructor(lane, asserter) { this.lane = lane; this.asserter = asserter; this.objects = new Map(); this.blobs = new Map(); this.edges = new Map(); this.names = new Map() }
-  put(v, name) { const k = D.kappaFromValue(v); this.objects.set(k, v); if (name) this.names.set(name, k); return k }
+  // salted (SCHEMA.md, "Salted leaves"): every object but the root carries key 42 -> a 16-byte keyed salt, and every
+  // edge's metadata begins with one, so a published kappa cannot be reopened by guessing its preimage.
+  constructor(lane, asserter, salted = saltedDefault()) { this.lane = lane; this.asserter = asserter; this.salted = !!salted; this.lk = this.salted ? laneKey(masterKey(), lane) : null; this.objects = new Map(); this.blobs = new Map(); this.edges = new Map(); this.names = new Map() }
+  put(v, name) {
+    if (this.salted) { if (v.has(SALT_KEY)) throw new Error(`key ${SALT_KEY} is reserved for the salt`); v = new Map(v); v.set(SALT_KEY, new Uint8Array(objectSalt(this.lk, v))) }
+    const k = D.kappaFromValue(v); this.objects.set(k, v); if (name) this.names.set(name, k); return k
+  }
   putBlob(b, name) { const k = D.kappaFromBytes(b); this.blobs.set(k, b); if (name) this.names.set(name, k); return k }
-  edge(s, t, rel, vk = null, md = null) { const e = D.edgeRecord(s, t, rel, this.asserter, vk, md); const k = D.kappaFromValue(e); this.edges.set(k, e); return k }
+  edge(s, t, rel, vk = null, md = null) {
+    if (this.salted) md = Buffer.concat([edgeSalt(this.lk, D.edgeRecord(s, t, rel, this.asserter, vk, md)), Buffer.from(md || [])])
+    const e = D.edgeRecord(s, t, rel, this.asserter, vk, md); const k = D.kappaFromValue(e); this.edges.set(k, e); return k
+  }
   ledger(name, desc, ks) { const k = this.put(new Map([[0, `${NS}/ledger/1`], [1, name], [2, ks], [3, this.lane], [4, desc]]), name); for (const c of ks) this.edge(k, c, 'composed-of'); return k }
   check(name, ledgerK, rule, facts) { const k = this.put(new Map([[0, `${NS}/check/1`], [1, ledgerK], [2, rule], [3, facts]]), name); this.edge(k, ledgerK, 'derived-from'); return k }
   root(composed, extra, prev = null) {
@@ -65,11 +94,12 @@ class Bundle {
     const mroot = D.merkleRoot(leaves.map(x => Buffer.from(x))).toString('hex')
     const v = new Map([[0, `${NS}/run-root/1`], [1, this.lane], [2, new Date().toISOString().slice(0, 10)],
       [3, [...this.names.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([n, k]) => [n, k])]   /* by name, as the Python minter sorts */, [4, mroot], [5, D.STATUS], [6, this.asserter], [7, D.UPSTREAM]])
+    if (this.salted) { extra = new Map(extra || []); extra.set('salted', 1); extra.set('salt', SALT_MODE) }   // the flag a verifier fails closed on; the root itself carries no salt
     if (extra) v.set(8, extra)
     // run-root/1 field 9 (optional, SCHEMA.md): the previous step's root κ; absent unless given, so a root without it encodes as before
     if (prev != null) { if (!/^sha256:[0-9a-f]{64}$/.test(prev)) throw new Error(`prev must be a sha256 root kappa, got ${prev}`); v.set(9, prev) }
     const rk = D.kappaFromValue(v); this.objects.set(rk, v)
-    for (const n of composed) { const e = D.edgeRecord(rk, this.names.get(n), 'composed-of', this.asserter); this.edges.set(D.kappaFromValue(e), e) }
+    for (const n of composed) { const e = D.edgeRecord(rk, this.names.get(n), 'composed-of', this.asserter, null, this.salted ? edgeSalt(this.lk, D.edgeRecord(rk, this.names.get(n), 'composed-of', this.asserter, null, null)) : null); this.edges.set(D.kappaFromValue(e), e) }
     this.rootK = rk; this.mroot = mroot; this.nleaves = leaves.length
     return rk
   }
@@ -81,7 +111,7 @@ const js = (v) => v instanceof Map ? Object.fromEntries([...v].map(([k, x]) => [
 
 function readJson(p) { try { return JSON.parse(readFileSync(p, 'utf8')) } catch { return null } }
 
-export function mint(instDir, runId, { out = null, sign = false, prev = null } = {}) {
+export function mint(instDir, runId, { out = null, sign = false, prev = null, salted = saltedDefault() } = {}) {
   const runDir = join(instDir, 'runs', runId)
   if (!existsSync(runDir)) throw new Error(`no run directory at ${runDir}`)
   const outDir = out || join(runDir, 'evidence')
@@ -95,7 +125,7 @@ export function mint(instDir, runId, { out = null, sign = false, prev = null } =
     asserter = D.anchorFromKey('ed25519', raw)
     signer = { kp, raw, anchor: asserter }
   }
-  const B = new Bundle(lane, asserter)
+  const B = new Bundle(lane, asserter, salted)
 
   // legacy runs (pre run.json, proposals directly under the run dir) mint too
   const runBlob = existsSync(join(runDir, 'run.json')) ? B.putBlob(Buffer.from(redact(readFileSync(join(runDir, 'run.json'), 'utf8'))), 'source:run.json') : null
@@ -287,6 +317,35 @@ export function verify(bundle, log = console.log) {
   const kind = (v) => v instanceof Map ? String(v.get(0) || '').split('/').slice(-2, -1)[0] : ''
   if (!root || kind(root) !== 'run-root') { fail('root kappa is not a run-root object in the bundle'); return { ok: false, fails } }
   log(`root ${rootK} | status: ${root.get(5)} | minted ${root.get(2)} | lane ${root.get(1)}`)
+  // salted leaves: when the root says so, every object but the root carries key 42 -> 16 bytes and every edge's metadata
+  // begins with 16 bytes. Fail closed; a root without the flag verifies as before.
+  const has16 = (x) => (x instanceof Uint8Array && x.length === 16)
+  if (root.get(8) instanceof Map && root.get(8).get('salted') === 1) {
+    const bareO = [...objects].filter(([k, v]) => k !== rootK && !(v instanceof Map && has16(v.get(SALT_KEY)))).map(([k]) => k)
+    const bareE = [...edges].filter(([, e]) => !(e.has(5) && Array.from(e.get(5)).length >= 16)).map(([k]) => k)
+    const salts = [...[...objects].filter(([k, v]) => k !== rootK && v instanceof Map && has16(v.get(SALT_KEY))).map(([, v]) => Buffer.from(v.get(SALT_KEY)).toString('hex')),
+      ...[...edges.values()].filter(e => e.has(5)).map(e => Buffer.from(Array.from(e.get(5)).slice(0, 16)).toString('hex'))]
+    for (const k of bareO.slice(0, 5)) fail(`salted bundle: object ${k} carries no 16-byte salt at key 42`)
+    for (const k of bareE.slice(0, 5)) fail(`salted bundle: edge ${k} carries no 16-byte salt in its metadata`)
+    if (bareO.length > 5 || bareE.length > 5) fail(`salted bundle: ${bareO.length} objects and ${bareE.length} edges unsalted in all`)
+    if (new Set(salts).size !== salts.length) fail('salted bundle: a salt is used twice')
+    if (!bareO.length && !bareE.length) {
+      log(`salted: ${objects.size - 1} objects and ${edges.size} edges each carry a 16-byte salt`)
+      if (root.get(8).get('salt') === SALT_MODE) {   // informational, never a FAIL: only the key holder can re-derive
+        const mk = masterKey(false)
+        if (!mk) log('salt keys: no salt key on this machine; salts not re-derived (a reader without the key cannot)')
+        else {
+          const lk = laneKey(mk, root.get(1)); let miss = 0
+          for (const [k, v] of objects) { if (k === rootK) continue; const bare = new Map([...v].filter(([x]) => x !== SALT_KEY)); miss += !Buffer.from(v.get(SALT_KEY)).equals(objectSalt(lk, bare)) }
+          for (const e of edges.values()) { const md = Buffer.from(Array.from(e.get(5))); const rest = md.subarray(SALT_LEN)
+            const bare = D.edgeRecord(e.get(0), e.get(1), D.RELATION_NAME[e.get(2)], e.get(3), e.has(4) ? e.get(4) : null, rest.length ? rest : null)
+            miss += !md.subarray(0, SALT_LEN).equals(edgeSalt(lk, bare)) }
+          const n = objects.size - 1 + edges.size
+          log(miss ? `salt keys: ${miss} of ${n} do not re-derive under this machine's key (minted under another key)` : `salt keys: all ${n} re-derive under this machine's key (the mint is reproducible here)`)
+        }
+      }
+    }
+  } else if ([...objects.values()].some(v => v instanceof Map && v.has(SALT_KEY))) fail('an object carries the salt key 42 but the root does not declare the bundle salted')
   if (root.has(9)) {   // run-root/1 field 9: the previous step's root; verifyChain checks the link
     if (!(typeof root.get(9) === 'string' && /^sha256:[0-9a-f]{64}$/.test(root.get(9)))) fail(`run-root field 9 (prev) is not a sha256 root kappa: ${JSON.stringify(js(root.get(9)))}`)
     else log(`prev root ${root.get(9)} (chain link; checked against the previous bundle by chain)`)
